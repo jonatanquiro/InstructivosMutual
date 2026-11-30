@@ -1785,6 +1785,7 @@
         { valor: m.total, etiqueta: "Solicitudes", clase: "stat-texto-grande" },
         { valor: m.liquidados, etiqueta: "Liquidados", clase: "stat-verde" },
         { valor: m.rechazados, etiqueta: "Rechazados", clase: "stat-rojo" },
+        { valor: m.cuenta["No lo tomó"], etiqueta: "No lo tomó", clase: "stat-violeta" },
         { valor: m.enCurso, etiqueta: "En curso (sin cerrar)", clase: "stat-texto-grande" },
         { valor: prestTextoAprobacion(m), etiqueta: "Aprobación (de las resueltas)", clase: "stat-texto-grande" },
         { valor: prestMonedaCorta(m.monto), etiqueta: "Monto liquidado", clase: "stat-verde" },
@@ -2085,13 +2086,14 @@
           m.total,
           m.liquidados,
           m.rechazados,
+          m.cuenta["No lo tomó"],
           m.enCurso,
           prestTextoAprobacion(m),
           formatearMoneda(m.monto),
         ];
       });
       document.getElementById("tablaPrestSucursales").innerHTML = tabla(
-        ["Sucursal", "Solicitudes", "Liquidados", "Rechazados", "En curso", "Aprobación", "Monto liquidado"],
+        ["Sucursal", "Solicitudes", "Liquidados", "Rechazados", "No lo tomó", "En curso", "Aprobación", "Monto liquidado"],
         filas
       );
     }
@@ -2135,6 +2137,8 @@
               <td class="num">${v.total}</td>
               <td class="num">${v.liquidados}</td>
               <td class="num">${v.rechazados}</td>
+              <td class="num">${v.cuenta["No lo tomó"]}</td>
+              <td class="num">${v.enCurso}</td>
               <td class="num">${prestTextoAprobacion(v)}</td>
               <td class="num">${formatearMoneda(v.monto)}</td>
               <td class="num">${v.promedio == null ? "—" : formatearMoneda(v.promedio)}</td>
@@ -2144,6 +2148,7 @@
       contenedor.innerHTML = resumen.length
         ? `<table class="tabla-usuarios"><thead><tr>
             <th>Vendedor</th><th class="num">Solicitudes</th><th class="num">Liquidados</th><th class="num">Rechazados</th>
+            <th class="num">No lo tomó</th><th class="num">En curso</th>
             <th class="num">Aprobación</th><th class="num">Monto liquidado</th><th class="num">Promedio</th>
           </tr></thead><tbody>${filas}</tbody></table>`
         : '<div class="sin-resultados">Sin solicitudes para este filtro.</div>';

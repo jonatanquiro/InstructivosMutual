@@ -2878,6 +2878,8 @@ main.cb-main { max-width: 1200px; padding-bottom: 10rem; }
   color: var(--texto);
 }
 .tarjeta-stat.stat-texto-grande strong { color: var(--texto); }
+.tarjeta-stat.stat-violeta strong { color: #5e48a3; }
+:root[data-theme="oscuro"] .tarjeta-stat.stat-violeta strong { color: #b9a8ec; }
 .prest-scroll { overflow-x: auto; }
 .prest-scroll .num, .prest-scroll th.num { text-align: right; white-space: nowrap; }
 .prest-scroll .nw { white-space: nowrap; }
