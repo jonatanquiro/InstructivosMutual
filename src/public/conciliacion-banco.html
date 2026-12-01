@@ -381,7 +381,7 @@
         propuestas,
         sinPar: movs.filter((m) => ["M", "R", "B", "Q"].includes(m.lado) && !m.rubro_gasto
           && estadoDe.get(m.id) === "sin_par" && coincide(m)).sort(porFecha),
-        anteriores: datos.cuadre.con_arrastre ? [] : movs.filter((m) => m.lado === "A"
+        anteriores: datos.cuadre.con_arrastre ? [] : movs.filter((m) => m.lado === "A" && !m.ya_pendiente
           && estadoDe.get(m.id) === "sin_par" && coincide(m)).sort(porFecha),
         gastos: gastosSueltos().filter(coincide).sort(porFecha),
         mesSiguiente: datos.cruces.filter((c) => c.estado === "mes_siguiente" && cruceCoincide(c))

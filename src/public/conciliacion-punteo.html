@@ -227,7 +227,7 @@
       for (const m of datos.movimientos) {
         if (cruzados.has(m.id)) continue;
         if (m.lado === "A") {
-          if (!datos.cuadre.con_arrastre && Number(m.importe) !== 0) {
+          if (!datos.cuadre.con_arrastre && !m.ya_pendiente && Number(m.importe) !== 0) {
             if (!anterioresPorDia.has(m.fecha)) anterioresPorDia.set(m.fecha, []);
             anterioresPorDia.get(m.fecha).push(m);
           }

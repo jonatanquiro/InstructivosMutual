@@ -504,13 +504,20 @@ async function periodoVecino(requestFactory, p, delta) {
   return r.recordset[0] || null;
 }
 
-// El primer mes (PRIMER_PERIODO) es el punto de partida: sus pendientes NO
-// pasan al mes siguiente al cerrarlo. Si pasaran, los asientos de septiembre
-// que vienen de agosto obligarían a cargar agosto, y éste julio, y así. El mes
-// siguiente se concilia como un primer mes: los asientos de sus primeros días
-// se buscan en el resumen anterior (regla "mes anterior"), no en arrastrados.
+// El primer mes (PRIMER_PERIODO) es el punto de partida: al cerrarlo, lo que
+// quedó pendiente sin más NO pasa al mes siguiente. Si pasara, los asientos de
+// septiembre que vienen de agosto obligarían a cargar agosto, y éste julio, y
+// así. Sí pasa lo que se dejó para el mes siguiente a propósito (PASA_A_PROPOSITO):
+// lo marcado "Se registra el mes siguiente" (incluye los gastos del resumen, que
+// se asientan el mes que viene), las diferencias pasadas a gastos o al mes
+// siguiente, y las cargas manuales. El mes siguiente se concilia como un primer
+// mes: los asientos de sus primeros días se buscan en el resumen anterior
+// (regla "mes anterior"); lo que pasó a propósito se suma como pendiente.
 const esPuntoDePartida = (p) => !!p && p.anio === PRIMER_PERIODO.anio && p.mes === PRIMER_PERIODO.mes;
 const usaArrastre = (anterior) => anterior?.estado === "cerrado" && !esPuntoDePartida(anterior);
+// Partidas de la carga manual (ver agregarPartidaManual).
+const ES_MANUAL = "clave LIKE '_|MANUAL|%'";
+const PASA_A_PROPOSITO = `(${EXISTE_CRUCE("'mes_siguiente'")} OR m.clave LIKE 'B|AJUSTE|%|2' OR m.${ES_MANUAL})`;
 
 // Trae los pendientes del mes anterior (si está cerrado) al período, une los
 // cruces del motor con esos pendientes y cruza los que coinciden exacto.
@@ -520,7 +527,9 @@ async function prepararArrastre(periodoId, usuarioId) {
   const p = await datosPeriodo(() => pool.request(), periodoId);
   if (!p || p.estado !== "abierto") return;
   const anterior = await periodoVecino(() => pool.request(), p, -1);
-  if (!usaArrastre(anterior)) return;
+  if (anterior?.estado !== "cerrado") return;
+  // Después del punto de partida sólo pasa lo que se dejó a propósito.
+  const soloAProposito = esPuntoDePartida(anterior);
 
   const transaccion = new sql.Transaction(pool);
   await transaccion.begin();
@@ -534,6 +543,7 @@ async function prepararArrastre(periodoId, usuarioId) {
       const rPend = await req().input("ant", sql.Int, anterior.id).query(`
         SELECT m.* FROM conc_movimientos m
         WHERE m.periodo_id = @ant AND m.lado IN ('M', 'B', 'Q', 'R') AND m.importe <> 0 AND ${SIN_CONCILIAR}
+          ${soloAProposito ? `AND ${PASA_A_PROPOSITO}` : ""}
       `);
       if (rPend.recordset.length) {
         const tabla = new sql.Table("#conc_arrastre");
@@ -589,8 +599,9 @@ async function prepararArrastre(periodoId, usuarioId) {
     `);
 
     // 3) Si una propuesta todavía usa un 'A', ese movimiento ya estaba
-    //    conciliado el mes anterior: se avisa en la nota.
-    await req().input("aviso", sql.NVarChar, AVISO_YA_CONCILIADO)
+    //    conciliado el mes anterior: se avisa en la nota. (Después del punto
+    //    de partida no: ahí los 'A' que no pasaron quedaron sin conciliar.)
+    if (!soloAProposito) await req().input("aviso", sql.NVarChar, AVISO_YA_CONCILIADO)
       .input("avisoLike", sql.NVarChar, AVISO_YA_CONCILIADO + "%").query(`
       UPDATE c SET nota = LEFT(@aviso + ISNULL(' ' + c.nota, ''), 400)
       FROM conc_cruces c
@@ -890,7 +901,9 @@ function calcularCuadre(periodo, movimientos, cruces, conArrastre) {
     const delBanco = items.filter((m) => !ES_MAYOR(m));
     // Sin arrastre, todo cruce de un asiento contra el resumen del mes anterior
     // (del motor o hecho a mano con un movimiento 'A') explica la diferencia inicial.
-    const conMesAnterior = REGLAS_MES_ANTERIOR.includes(c.regla) || items.some((m) => m.lado === "A");
+    // (Si el cruce usa un pendiente que pasó a propósito, ése ya se cuenta abajo.)
+    const conMesAnterior = (REGLAS_MES_ANTERIOR.includes(c.regla) || items.some((m) => m.lado === "A"))
+      && !items.some((m) => m.lado === "Q" || m.lado === "R");
     if (!conArrastre && conMesAnterior) totMesAnt += suma(delMayor);
     else if (delMayor.length && delBanco.length) {
       const dif = suma(delMayor) - suma(delBanco);
@@ -901,10 +914,10 @@ function calcularCuadre(periodo, movimientos, cruces, conArrastre) {
   if (conArrastre) {
     totMesAnt = suma(movimientos.filter((m) => m.lado === "Q")) - suma(movimientos.filter((m) => m.lado === "R"));
   } else {
-    // Sin arrastre, las partidas cargadas a mano (de antes del punto de
-    // partida) también explican la diferencia de saldos al inicio.
-    totMesAnt += suma(movimientos.filter((m) => m.lado === "Q" && m.manual))
-      - suma(movimientos.filter((m) => m.lado === "R" && m.manual));
+    // Sin arrastre completo (primer mes o el que sigue al punto de partida),
+    // lo que pasó a propósito y las cargas manuales también explican la
+    // diferencia de saldos al inicio.
+    totMesAnt += suma(movimientos.filter((m) => m.lado === "Q")) - suma(movimientos.filter((m) => m.lado === "R"));
   }
 
   const iniMayor = centavos(periodo.saldo_ini_mayor);
@@ -1066,6 +1079,8 @@ async function sugerencias(pool, mov, periodo) {
     SELECT m.id, m.lado, m.fecha, m.concepto, m.detalle, m.importe FROM conc_movimientos m
     WHERE m.periodo_id = @p AND m.lado IN (${ladosOpuestos.map((l) => `'${l}'`).join(",")})
       AND m.importe <> 0 AND ${A_REVISAR}
+      -- Un 'A' que ya pasó como pendiente ('Q') se ofrece una sola vez, como 'Q'.
+      AND NOT (m.lado = 'A' AND EXISTS (SELECT 1 FROM conc_movimientos q WHERE q.periodo_id = m.periodo_id AND q.lado = 'Q' AND q.clave = 'Q' + SUBSTRING(m.clave, 2, 250)))
   `);
   const objetivo = centavos(mov.importe);
   const signo = Math.sign(objetivo);
@@ -1411,7 +1426,6 @@ async function marcarMesSiguiente(movimientoId, usuarioId) {
 // pendientes arrastrados: del banco ('Q') o del mayor ('R'), con clave
 // "Q|MANUAL|..." para distinguirlas (las relecturas y el arrastre no las tocan).
 // El motivo queda como observación, con quién la cargó y cuándo.
-const ES_MANUAL = "clave LIKE '_|MANUAL|%'";
 
 async function agregarPartidaManual(periodoId, datos, usuarioId) {
   const lado = datos.lado === "banco" ? "Q" : datos.lado === "mayor" ? "R" : null;
@@ -1592,6 +1606,8 @@ async function cargarPeriodo(periodoId) {
       SELECT m.id, m.lado, m.orden, m.fecha, m.concepto, m.detalle, m.comprob, m.nro, m.suc, m.importe, m.saldo,
              m.por_acreditar, m.cuit, m.rubro_gasto,
              CASE WHEN m.lado IN ('Q', 'R') AND m.${ES_MANUAL} THEN 1 ELSE 0 END AS manual,
+             -- 'A' del resumen anterior que ya vino como pendiente ('Q'): no se repite en pantalla.
+             CASE WHEN m.lado = 'A' AND EXISTS (SELECT 1 FROM conc_movimientos q WHERE q.periodo_id = m.periodo_id AND q.lado = 'Q' AND q.clave = 'Q' + SUBSTRING(m.clave, 2, 250)) THEN 1 ELSE 0 END AS ya_pendiente,
              (SELECT COUNT(*) FROM conc_observaciones o WHERE o.movimiento_id = m.id) AS obs,
              CASE WHEN EXISTS (SELECT 1 FROM conc_revisados v WHERE v.movimiento_id = m.id) THEN 1 ELSE 0 END AS revisado
       FROM conc_movimientos m WHERE m.periodo_id = @id AND m.lado <> 'X' ORDER BY m.lado, m.orden
