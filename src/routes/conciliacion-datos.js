@@ -4,9 +4,11 @@
 // para que las rutas queden cortas y esto se pueda reusar desde scripts.
 const fs = require("fs/promises");
 const crypto = require("crypto");
+const os = require("os");
 const path = require("path");
 const { sql, getPool } = require("../config/db");
 const { ejecutarMotor, ErrorMotor, CARPETA_BANCOS } = require("../config/motor");
+const { completarNombres, nombresConocidos } = require("../config/nombres-bcra");
 
 const REGLAS_MES_ANTERIOR = ["Mes anterior", "Gastos mes anterior"];
 const NOTA_DUDOSA = /Diferencia|difiere|Fechas distantes/i;
@@ -152,14 +154,55 @@ async function encolarLectura(banco, anio, mes, usuarioId) {
   return null;
 }
 
+// Nombres por CUIT para que el motor compare el apellido del asiento con el
+// titular de la transferencia: todo el padrón de socios (unos 13.000 CUIT)
+// más los nombres del BCRA ya consultados. Se le pasan en un archivo JSON
+// temporal { cuit: [nombre, ...] }. Si falla la base de socios se cruza igual.
+async function archivoDeNombres(pool) {
+  const nombres = {};
+  try {
+    const r = await pool.request().query(`
+      SELECT CAST(SONID AS VARCHAR(20)) AS cuit, RTRIM(SONOMB) AS nombre
+      FROM [UNION].dbo.SOMAESGRAL
+      WHERE SONID BETWEEN 20000000000 AND 34999999999
+    `);
+    for (const f of r.recordset) (nombres[f.cuit] ||= []).push(f.nombre);
+  } catch (error) {
+    console.error("Error leyendo el padrón de socios para el motor:", error.message);
+  }
+  for (const [cuit, nombre] of Object.entries(await nombresConocidos())) (nombres[cuit] ||= []).push(nombre);
+  const archivo = path.join(os.tmpdir(), `conc-nombres-${process.pid}-${Date.now()}.json`);
+  await fs.writeFile(archivo, JSON.stringify(nombres));
+  return { archivo, nombres };
+}
+
+async function correrMotor(pool, banco, anio, mes) {
+  const opciones = { base: CARPETA_BANCOS, banco, periodo: periodoTexto(mes, anio) };
+  let { archivo, nombres } = await archivoDeNombres(pool);
+  try {
+    let resultado = await ejecutarMotor("conciliar", { ...opciones, nombres: archivo });
+    if (!resultado.ok) return resultado;
+    // CUIT del banco que no son socios ni tienen nombre del BCRA todavía: se
+    // consultan y, si aparece alguno, se vuelve a cruzar (los PDF ya quedaron
+    // en caché, la segunda vuelta es rápida).
+    const faltan = resultado.movimientos
+      .filter((m) => m.lado !== "M" && m.cuit && m.cuit !== CUIT_PROPIO && !m.rubro_gasto && !nombres[m.cuit])
+      .map((m) => m.cuit);
+    if (faltan.length && (await completarNombres(faltan)) > 0) {
+      await fs.rm(archivo, { force: true });
+      ({ archivo, nombres } = await archivoDeNombres(pool));
+      resultado = await ejecutarMotor("conciliar", { ...opciones, nombres: archivo });
+    }
+    return resultado;
+  } finally {
+    await fs.rm(archivo, { force: true });
+  }
+}
+
 async function leerYGuardar(banco, anio, mes, usuarioId) {
   let resultado;
   try {
-    resultado = await ejecutarMotor("conciliar", {
-      base: CARPETA_BANCOS,
-      banco,
-      periodo: periodoTexto(mes, anio),
-    });
+    resultado = await correrMotor(await getPool(), banco, anio, mes);
   } catch (error) {
     if (!(error instanceof ErrorMotor)) throw error;
     resultado = { ok: false, error: error.message };
@@ -461,6 +504,14 @@ async function periodoVecino(requestFactory, p, delta) {
   return r.recordset[0] || null;
 }
 
+// El primer mes (PRIMER_PERIODO) es el punto de partida: sus pendientes NO
+// pasan al mes siguiente al cerrarlo. Si pasaran, los asientos de septiembre
+// que vienen de agosto obligarían a cargar agosto, y éste julio, y así. El mes
+// siguiente se concilia como un primer mes: los asientos de sus primeros días
+// se buscan en el resumen anterior (regla "mes anterior"), no en arrastrados.
+const esPuntoDePartida = (p) => !!p && p.anio === PRIMER_PERIODO.anio && p.mes === PRIMER_PERIODO.mes;
+const usaArrastre = (anterior) => anterior?.estado === "cerrado" && !esPuntoDePartida(anterior);
+
 // Trae los pendientes del mes anterior (si está cerrado) al período, une los
 // cruces del motor con esos pendientes y cruza los que coinciden exacto.
 // Se puede llamar varias veces: lo ya hecho no se repite.
@@ -469,7 +520,7 @@ async function prepararArrastre(periodoId, usuarioId) {
   const p = await datosPeriodo(() => pool.request(), periodoId);
   if (!p || p.estado !== "abierto") return;
   const anterior = await periodoVecino(() => pool.request(), p, -1);
-  if (!anterior || anterior.estado !== "cerrado") return;
+  if (!usaArrastre(anterior)) return;
 
   const transaccion = new sql.Transaction(pool);
   await transaccion.begin();
@@ -1000,7 +1051,7 @@ async function sugerencias(pool, mov, periodo) {
   // Para un asiento del mes, también los últimos días del resumen anterior ('A'),
   // salvo que el mes anterior esté cerrado (ahí ya vienen como pendientes 'Q').
   const anterior = await periodoVecino(() => pool.request(), periodo, -1);
-  const conArrastre = anterior?.estado === "cerrado";
+  const conArrastre = usaArrastre(anterior);
   const ladosOpuestos = mov.lado === "M" || mov.lado === "R"
     ? ["B", "Q", ...(mov.lado === "M" && !conArrastre ? ["A"] : [])]
     : ["M", "R"];
@@ -1243,10 +1294,17 @@ async function enTransaccion(periodoId, accion) {
 // del lado del banco: uno que entra en el cruce y lo deja exacto, y su
 // opuesto, que queda pendiente como gasto ("Diferencias a imputar en gastos")
 // y pasa al mes siguiente al cerrar, para conciliarlo con el asiento de gastos.
+//
+// Diferencia al mes siguiente: lo mismo, pero la diferencia es un error de
+// importe del mayor que se corrige con un asiento del mes siguiente (ej. el
+// mayor tiene 63.417,19 y el banco 63.497,19). El renglón pendiente no es un
+// gasto: queda marcado "Se registra el mes siguiente", pasa al cerrar y allá
+// se concilia con el asiento que corrige el mayor.
 const RUBRO_DIFERENCIAS = "Diferencias a imputar en gastos";
 const CLAVE_AJUSTE = (numero, n) => `B|AJUSTE|${numero}|${n}`;
+const REGLA_MES_SIGUIENTE = "Se registra el mes siguiente";
 
-async function agregarAjusteGastos(req, periodoId, movs, diferencia) {
+async function agregarAjuste(req, periodoId, movs, diferencia, destino) {
   const rNumero = await req().query("SELECT ISNULL(MAX(numero), 0) + 1 AS numero FROM conc_cruces WHERE periodo_id = @periodoId");
   const numero = rNumero.recordset[0].numero;
   const rMovs = await req().query(`SELECT MAX(fecha) AS fecha, MAX(orden) AS orden FROM conc_movimientos
@@ -1256,21 +1314,25 @@ async function agregarAjusteGastos(req, periodoId, movs, diferencia) {
     .input("clave", sql.NVarChar, CLAVE_AJUSTE(numero, n))
     .input("orden", sql.Int, (orden || 0) + n)
     .input("fecha", sql.Date, fecha)
-    .input("concepto", sql.NVarChar, n === 1 ? `Diferencia del cruce N° ${numero} (pasa a gastos)`
-      : `Diferencia del cruce N° ${numero} (a imputar en gastos)`)
+    .input("concepto", sql.NVarChar, destino === "gastos"
+      ? (n === 1 ? `Diferencia del cruce N° ${numero} (pasa a gastos)` : `Diferencia del cruce N° ${numero} (a imputar en gastos)`)
+      : (n === 1 ? `Diferencia del cruce N° ${numero} (se corrige en el mayor del mes siguiente)`
+        : `Diferencia del cruce N° ${numero} (a corregir en el mayor del mes siguiente)`))
     .input("importe", sql.Decimal(18, 2), importe)
     .input("rubro", sql.NVarChar, rubro)
     .query(`INSERT INTO conc_movimientos (periodo_id, lado, clave, orden, fecha, concepto, importe, por_acreditar, rubro_gasto)
             OUTPUT inserted.id VALUES (@periodoId, 'B', @clave, @orden, @fecha, @concepto, @importe, 0, @rubro)`);
-  const r1 = await insertar(1, diferencia, RUBRO_DIFERENCIAS);
-  await insertar(2, -diferencia, RUBRO_DIFERENCIAS);
-  return r1.recordset[0].id;
+  const rubro = destino === "gastos" ? RUBRO_DIFERENCIAS : null;
+  const r1 = await insertar(1, diferencia, rubro);
+  const r2 = await insertar(2, -diferencia, rubro);
+  return { entra: r1.recordset[0].id, pendiente: r2.recordset[0].id, numero };
 }
 
 // Concilia a mano los movimientos elegidos (uno o varios de cada lado). Si son
 // de un solo lado, tienen que anularse entre sí (asiento y contraasiento).
-// diferenciaAGastos: si hay diferencia, queda pendiente como gasto (ver arriba).
-async function crearCruceManual(periodoId, idsPedidos, usuarioId, nota, diferenciaAGastos = false) {
+// destinoDiferencia: si hay diferencia, "gastos" la deja pendiente como gasto
+// y "mes_siguiente" como corrección del mayor del mes siguiente (ver arriba).
+async function crearCruceManual(periodoId, idsPedidos, usuarioId, nota, destinoDiferencia = null) {
   const ids = [...new Set(listaIds(idsPedidos))];
   if (!ids.length) throw new ErrorConciliacion("No hay movimientos elegidos.");
   return enTransaccion(periodoId, async (req) => {
@@ -1289,12 +1351,21 @@ async function crearCruceManual(periodoId, idsPedidos, usuarioId, nota, diferenc
     let regla = hayMayor && hayBanco
       ? (movs.some((m) => m.lado === "A") ? "Mes anterior (manual)" : "Manual")
       : hayMayor ? "Anulados en mayor (manual)" : "Anulados en banco (manual)";
-    if (diferenciaAGastos && diferencia !== 0) {
-      ids.push(await agregarAjusteGastos(req, periodoId, movs, diferencia));
-      regla += ", diferencia a gastos";
+    let ajuste = null;
+    if (destinoDiferencia && diferencia !== 0) {
+      ajuste = await agregarAjuste(req, periodoId, movs, diferencia, destinoDiferencia);
+      ids.push(ajuste.entra);
+      regla += destinoDiferencia === "gastos" ? ", diferencia a gastos" : ", diferencia al mes siguiente";
       diferencia = 0;
     }
-    return insertarCruce(req, periodoId, { ids, regla, nota, estado: "conciliado", diferencia, usuarioId });
+    const cruceId = await insertarCruce(req, periodoId, { ids, regla, nota, estado: "conciliado", diferencia, usuarioId });
+    if (ajuste && destinoDiferencia === "mes_siguiente") {
+      await insertarCruce(req, periodoId, {
+        ids: [ajuste.pendiente], regla: REGLA_MES_SIGUIENTE, estado: "mes_siguiente", usuarioId,
+        nota: `Diferencia del cruce N° ${ajuste.numero}: se corrige en el mayor del mes siguiente.`,
+      });
+    }
+    return cruceId;
   });
 }
 
@@ -1362,7 +1433,7 @@ async function resolverCruce(cruceId, accion, usuarioId) {
         SELECT a.id, a.clave,
                (SELECT COUNT(*) FROM conc_cruce_items ci2 JOIN conc_cruces c2 ON c2.id = ci2.cruce_id
                 WHERE ci2.movimiento_id = par.id AND c2.deshecho = 0 AND c2.id <> @id
-                  AND c2.estado IN ('conciliado', 'mes_siguiente')) AS usado,
+                  AND c2.estado = 'conciliado') AS usado,
                par.id AS par_id
         FROM conc_cruce_items ci
         JOIN conc_movimientos a ON a.id = ci.movimiento_id AND a.clave LIKE 'B|AJUSTE|%|1'
@@ -1371,7 +1442,17 @@ async function resolverCruce(cruceId, accion, usuarioId) {
         WHERE ci.cruce_id = @id
       `);
       if (rAjuste.recordset.some((a) => a.usado)) {
-        throw new ErrorConciliacion("La diferencia de este cruce ya se concilió con un asiento de gastos: deshacé ese cruce primero.");
+        throw new ErrorConciliacion("La diferencia de este cruce ya se concilió con otro asiento: deshacé ese cruce primero.");
+      }
+      // El pendiente marcado "mes siguiente" (diferencia al mes siguiente) se va con él.
+      const pares = rAjuste.recordset.map((a) => a.par_id).filter(Boolean);
+      if (pares.length) {
+        await req().input("usuarioId", sql.Int, usuarioId).query(`
+          UPDATE c SET deshecho = 1, deshecho_por = @usuarioId, fecha_deshecho = GETDATE()
+          FROM conc_cruces c
+          WHERE c.deshecho = 0 AND c.estado = 'mes_siguiente'
+            AND EXISTS (SELECT 1 FROM conc_cruce_items ci WHERE ci.cruce_id = c.id AND ci.movimiento_id IN (${pares.join(",")}))
+        `);
       }
       await q().query(`
         UPDATE conc_cruces SET deshecho = 1, deshecho_por = @usuarioId, fecha_deshecho = GETDATE()
@@ -1388,10 +1469,14 @@ async function resolverCruce(cruceId, accion, usuarioId) {
 }
 
 // Propuesta "exacta": un asiento contra un movimiento del banco, mismo importe,
-// a no más de DIAS_HABILES_EXACTA días hábiles. Son las que se pueden aceptar
-// todas juntas con un botón (que aprieta la contadora).
+// a no más de DIAS_HABILES_EXACTA días hábiles, y sin que el motor haya visto
+// que el titular de la transferencia es otro (nota NOTA_NOMBRE: puede ser un
+// tercero que paga por el socio, pero hay que mirarlo). Son las que se pueden
+// aceptar todas juntas con un botón (que aprieta la contadora).
+const NOTA_NOMBRE = "El nombre no coincide"; // la misma que motor/conciliar.py
 function esExacta(cruce, porId) {
   if (cruce.estado !== "a_confirmar" || cruce.items.length !== 2) return false;
+  if ((cruce.nota || "").includes(NOTA_NOMBRE)) return false;
   const items = cruce.items.map((id) => porId.get(id));
   const mayor = items.find(ES_MAYOR);
   const banco = items.find((m) => m && !ES_MAYOR(m));
@@ -1498,9 +1583,10 @@ async function cargarPeriodo(periodoId) {
     return cruce;
   });
 
-  // Con el mes anterior cerrado, la diferencia inicial se explica con lo arrastrado.
+  // Con el mes anterior cerrado, la diferencia inicial se explica con lo
+  // arrastrado (salvo después del punto de partida, que no arrastra).
   const anterior = await periodoVecino(() => pool.request(), periodo, -1);
-  const conArrastre = anterior?.estado === "cerrado";
+  const conArrastre = usaArrastre(anterior);
   const cuadre = calcularCuadre(periodo, movimientos, cruces, conArrastre);
   const cuadreMotor = periodo.cuadre_motor ? JSON.parse(periodo.cuadre_motor) : null;
 
@@ -1520,6 +1606,8 @@ async function cargarPeriodo(periodoId) {
       fechaProceso: periodo.fecha_proceso,
       cerradoPor: periodo.cerrado_por_nombre,
       fechaCierre: periodo.fecha_cierre,
+      // Primer mes: al cerrarlo, sus pendientes no pasan al siguiente.
+      puntoDePartida: esPuntoDePartida(periodo),
     },
     archivos: rArchivos.recordset,
     movimientos,

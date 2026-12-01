@@ -639,8 +639,8 @@
       const cierra = Math.abs(c.dif_final - c.sin_explicar_ini) < 0.005;
       const ok = await preguntar(
         `¿Cerrar ${p.bancoNombre} de ${NOMBRES_MES[p.mes - 1]} ${p.anio}? Quedan ${c.pend_mayor} asientos del mayor ` +
-        `y ${c.pend_banco} movimientos del banco pendientes (más ${c.pend_gastos} gastos): pasan al mes siguiente ` +
-        "para cruzarlos ahí. " + (cierra ? "El control de saldos cierra." :
+        `y ${c.pend_banco} movimientos del banco pendientes (más ${c.pend_gastos} gastos): ` +
+        (p.puntoDePartida ? "es el punto de partida, NO pasan al mes siguiente. " : "pasan al mes siguiente para cruzarlos ahí. ") + (cierra ? "El control de saldos cierra." :
           `ATENCIÓN: el control de saldos no cierra (diferencia final $ ${importe(c.dif_final)}).`) +
         " Una vez cerrado, el mes queda sólo para consulta.", [
           { valor: true, texto: "🔒 Cerrar el mes" },
@@ -684,24 +684,26 @@
           "Tildá también lo que corresponde del otro lado.", [{ valor: true, texto: "Entendido" }]);
         return;
       }
-      let diferenciaAGastos = false;
+      let diferencia = null;
       if (!unSoloLado && Math.abs(s.dif) >= 0.005) {
         const ok = await preguntar(`Entre el mayor y el banco hay una diferencia de $ ${importe(s.dif)}. ` +
-          "¿Conciliar igual? Podés dejar la diferencia registrada en este cruce, o pasarla a gastos: " +
-          "queda pendiente como «Diferencias a imputar en gastos» hasta que la concilies con el asiento de gastos " +
-          "(si no, pasa al mes siguiente al cerrar).", [
+          "¿Conciliar igual? Podés dejar la diferencia registrada en este cruce; pasarla a gastos " +
+          "(queda pendiente como «Diferencias a imputar en gastos» hasta que la concilies con el asiento de gastos); " +
+          "o dejarla para el mes siguiente, si el mayor tiene mal el importe y se corrige con un asiento del mes que viene " +
+          "(queda como partida pendiente, pasa al cerrar y allá se concilia con ese asiento).", [
+          { valor: "mes_siguiente", texto: "Conciliar y dejar la diferencia para el mes siguiente" },
           { valor: "gastos", texto: "Conciliar y pasar la diferencia a gastos" },
           { valor: true, texto: "Conciliar con diferencia" },
           { valor: false, texto: "Cancelar", secundario: true },
         ]);
         if (!ok) return;
-        diferenciaAGastos = ok === "gastos";
+        if (ok === "gastos" || ok === "mes_siguiente") diferencia = ok;
       }
       try {
         await pedirJson(`/api/conciliacion/periodos/${periodoId}/cruces`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ movimientos: [...tildados], diferenciaAGastos }),
+          body: JSON.stringify({ movimientos: [...tildados], diferencia }),
         });
         tildados.clear();
       } catch (error) {

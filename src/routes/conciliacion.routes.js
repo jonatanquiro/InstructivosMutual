@@ -396,10 +396,12 @@ router.get("/periodos/:id", async (req, res) => {
 // Conciliar a mano los movimientos tildados en el punteo.
 router.post("/periodos/:id/cruces", async (req, res) => {
   const id = Number(req.params.id);
-  const { movimientos, nota, diferenciaAGastos } = req.body;
+  const { movimientos, nota, diferenciaAGastos, diferencia } = req.body;
   if (!Number.isInteger(id) || !Array.isArray(movimientos)) return res.status(400).json({ error: "Pedido inválido" });
+  // diferencia: "gastos" | "mes_siguiente" (diferenciaAGastos: forma vieja de "gastos").
+  const destino = ["gastos", "mes_siguiente"].includes(diferencia) ? diferencia : diferenciaAGastos === true ? "gastos" : null;
   try {
-    const cruceId = await datos.crearCruceManual(id, movimientos, req.session.usuarioId, nota, diferenciaAGastos === true);
+    const cruceId = await datos.crearCruceManual(id, movimientos, req.session.usuarioId, nota, destino);
     res.json({ ok: true, cruceId });
   } catch (error) {
     if (error instanceof datos.ErrorConciliacion) return res.status(409).json({ error: error.message });

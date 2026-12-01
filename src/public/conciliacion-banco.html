@@ -740,19 +740,22 @@
             [{ valor: true, texto: "Entendido" }]);
         }
       }
-      let diferenciaAGastos = false;
+      let diferencia = null;
       if (mayor.length && banco.length && cent(mayor) !== cent(banco)) {
         const ok = await preguntar(`Entre el mayor y el banco hay una diferencia de ${pesos((cent(mayor) - cent(banco)) / 100)}. ` +
-          "¿Conciliar igual? Podés dejar la diferencia registrada en este cruce, o pasarla a gastos: queda pendiente " +
-          "como «Diferencias a imputar en gastos» hasta conciliarla con el asiento de gastos (si no, pasa al mes siguiente).", [
+          "¿Conciliar igual? Podés dejar la diferencia registrada en este cruce; pasarla a gastos (queda pendiente " +
+          "como «Diferencias a imputar en gastos» hasta conciliarla con el asiento de gastos); o dejarla para el mes " +
+          "siguiente, si el mayor tiene mal el importe y se corrige con un asiento del mes que viene (queda como partida " +
+          "pendiente, pasa al cerrar y allá se concilia con ese asiento).", [
+          { valor: "mes_siguiente", texto: "Diferencia al mes siguiente" },
           { valor: "gastos", texto: "Pasar la diferencia a gastos" },
           { valor: true, texto: "Conciliar con diferencia" }, { valor: false, texto: "Cancelar", secundario: true }]);
         if (!ok) return;
-        diferenciaAGastos = ok === "gastos";
+        if (ok === "gastos" || ok === "mes_siguiente") diferencia = ok;
       }
       await ejecutar(`/api/conciliacion/periodos/${datos.periodo.id}/cruces`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ movimientos: ids, diferenciaAGastos }),
+        body: JSON.stringify({ movimientos: ids, diferencia }),
       }, () => { ids.forEach((id) => elegidos.delete(id)); cerrarPanel(); });
     }
 
@@ -846,10 +849,10 @@
         <div class="cb-resumen-cierre">
           <p>Conciliados: <strong>${k.mayor.conciliados} de ${k.mayor.total}</strong> asientos del mayor y
             <strong>${k.banco.conciliados} de ${k.banco.total}</strong> movimientos del banco.</p>
-          <p>Quedan sin conciliar (pasan al mes siguiente al cerrar): ${c.pend_mayor} asientos (${pesos(c.tot_pend_mayor)})
+          <p>Quedan sin conciliar (${p.puntoDePartida ? "es el punto de partida: NO pasan al mes siguiente" : "pasan al mes siguiente al cerrar"}): ${c.pend_mayor} asientos (${pesos(c.tot_pend_mayor)})
             y ${c.pend_banco} movimientos del banco (${pesos(c.tot_pend_banco)}).</p>
           <p>Gastos e impuestos del banco todavía sin asiento: ${c.pend_gastos} por ${pesos(c.tot_gastos)}
-            (se asientan el mes siguiente y también pasan solos).</p>
+            ${p.puntoDePartida ? "" : "(se asientan el mes siguiente y también pasan solos)"}.</p>
           ${c.propuestas ? `<p class="cb-alerta">Quedan <strong>${c.propuestas} propuestas sin revisar</strong>: conciliá o descartá cada una antes de cerrar.</p>` : ""}
           <p class="${cierra ? "cb-ok" : "cb-alerta"}">${cierra
             ? "✓ El control de saldos cierra: la diferencia al final es la misma que la del inicio."
@@ -881,8 +884,10 @@
         </div>`;
 
       document.getElementById("btnCerrarMes")?.addEventListener("click", async () => {
-        const ok = await preguntar(`¿Cerrar ${cab.nombre} de ${NOMBRES_MES[MES - 1]} ${ANIO}? Lo que quedó sin conciliar pasa ` +
-          "al mes siguiente para cruzarlo ahí. Después el mes queda sólo para consulta.", [
+        const ok = await preguntar(`¿Cerrar ${cab.nombre} de ${NOMBRES_MES[MES - 1]} ${ANIO}? ` + (p.puntoDePartida
+          ? "Es el punto de partida: lo que quedó sin conciliar NO pasa al mes siguiente. "
+          : "Lo que quedó sin conciliar pasa al mes siguiente para cruzarlo ahí. ") +
+          "Después el mes queda sólo para consulta.", [
           { valor: true, texto: "🔒 Cerrar el mes" }, { valor: false, texto: "Cancelar", secundario: true }]);
         if (ok) ejecutar(`/api/conciliacion/periodos/${p.id}/cerrar`, { method: "POST" });
       });

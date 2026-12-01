@@ -22,11 +22,10 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 
-from conciliar import CUIT_PROPIO, conciliar, cuadre, rubro_gasto, valores_a_acreditar
+from conciliar import CUIT, CUIT_PROPIO, conciliar, cuadre, rubro_gasto, valores_a_acreditar
 from extracto import avisos, del_mes, del_mes_anterior, extracto
 from lectores import BANCOS, MESES, ErrorLectura, leer_mayor, resumenes
 
-CUIT = re.compile(r'\b(?:20|23|24|27|30|33|34)\d{9}\b')
 DIAS_ANTERIOR_VISIBLES = 7   # últimos días del resumen anterior que se guardan para conciliar a mano
 LADOS = {'M': 'mayor', 'B': 'banco', 'A': 'banco del mes anterior'}
 
@@ -58,9 +57,11 @@ def _mov(x, lado, orden, banco=None):
     }
 
 
-def cmd_conciliar(base, banco, mes, anio):
+def cmd_conciliar(base, banco, mes, anio, nombres=None):
     """Como conciliar.cargar(), pero el banco sale del extracto continuo del año:
-    los movimientos se toman por su fecha, no por el PDF en que vinieron."""
+    los movimientos se toman por su fecha, no por el PDF en que vinieron.
+
+    nombres: {cuit: [nombre, ...]} (socios y BCRA) para desempatar por apellido."""
     f_mayor = _ruta_mayor(base, banco, mes, anio)
     if not f_mayor.exists():
         raise ErrorLectura(f'Falta el mayor de {banco} de {mes:02d}/{anio} ({f_mayor.name}).')
@@ -73,7 +74,7 @@ def cmd_conciliar(base, banco, mes, anio):
     ib, banco_movs, archivos_mes, detalle_banco = actual
     banco_ant, archivos_ant = del_mes_anterior(ext, banco, base, mes, anio)
     lista_avisos = avisos(ext, banco, base, mes, anio)
-    grupos = conciliar(mayor, banco_movs, banco_ant, banco)
+    grupos = conciliar(mayor, banco_movs, banco_ant, banco, nombres)
     c = cuadre(im, ib, mayor, banco_movs, grupos)
 
     _claves(mayor, 'M')
@@ -206,11 +207,14 @@ def main():
     p.add_argument('--tipo', choices=['mayor', 'resumen'])
     p.add_argument('--archivo', type=Path)
     p.add_argument('--parte', type=int, choices=[1, 2])
+    # JSON {cuit: [nombre, ...]} con el padrón de socios y los nombres del BCRA.
+    p.add_argument('--nombres', type=Path)
     a = p.parse_args()
 
     try:
         if a.accion == 'conciliar':
-            r = cmd_conciliar(a.base, a.banco, *a.periodo)
+            nombres = json.loads(a.nombres.read_text(encoding='utf-8')) if a.nombres else None
+            r = cmd_conciliar(a.base, a.banco, *a.periodo, nombres)
         elif a.accion == 'archivos':
             r = cmd_archivos(a.base, a.anio)
         else:

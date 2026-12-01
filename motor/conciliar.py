@@ -75,6 +75,109 @@ def parecido(m, b):
     return sum(1 for p in re.findall(r'[A-ZÑ]{4,}', m['concepto'].upper()) if p in texto)
 
 
+# --- Nombre del socio ------------------------------------------------------
+# En el mayor, el concepto de una transferencia suele empezar por el apellido
+# ("PERIOTTI PABLO (HM)"). Del lado del banco el nombre sale del texto del
+# resumen (Santander: "De paola belen allassia / ..."; Santa Fe: "TR.CTA
+# 2031... CASTILLO, MARIANO") y, por el CUIT, del padrón de socios o del BCRA
+# (Node se los pasa al motor: ver procesar.py --nombres).
+CUIT = re.compile(r'\b(?:20|23|24|27|30|33|34)\d{9}\b')
+# Palabras que no son apellidos: conceptos de asientos internos y textos fijos
+# de los resúmenes.
+NO_APELLIDOS = {
+    'TRANSFERENCIA', 'TRANSFERENCIAS', 'TRANSF', 'TRANSFER', 'TRANSACD', 'DEBIN', 'CREDIN', 'CREDITO', 'DEBITO',
+    'DEPOSITO', 'DEPOSITOS', 'PAGO', 'PAGOS', 'ACREDIT', 'ACREDITACION', 'VALORES', 'RECIBIDA', 'REALIZADA',
+    'INMEDIATA', 'CUIT', 'CUOTA', 'CUOTAS', 'SOCIO', 'SOCIOS', 'VARIOS', 'OTROS', 'TITULAR', 'CHEQUE', 'CHEQUES',
+    'INTERBANK', 'GRAVADA', 'CLIENTE', 'DEVOLUCION', 'REINTEGRO', 'COBRO', 'ORDEN', 'RECAUDACION', 'MOBILE',
+    'BANKING', 'MUTUAL',
+}
+# Asientos de transferencias entre cuentas propias ("SANTANDERRIO A FRANC",
+# "CREDICOOP A FRANCES", "TRANSFERENCIA A FRAN", "ALLARIA A SANTANDERR"):
+# van con movimientos propios.
+INTERNO = re.compile(
+    r'^\s*(?:TRANSF\w*|SANTANDER\w*|RIO|COINAG|CREDICOOP|FRANCES|NACION|SANTA\s*FE|NBSF|BCO|BANCO)\b'
+    r'|^\s*\S+\s+A\s+(?:SANTANDER\w*|RIO|COINAG|CRED\w*|FRANC\w*|NACION|SANTA\s*FE|NBSF|ALLAR\w*|BCO|BANCO)\b',
+    re.I)
+NO_APELLIDOS |= {'BANCO', 'BCO', 'SANTANDER', 'SANTANDERRIO', 'COINAG', 'CREDICOOP', 'FRANCES', 'NACION', 'NBSF'}
+NOTA_NOMBRE = 'El nombre no coincide'
+
+
+def _palabras(texto):
+    """Palabras en mayúsculas, sin acentos (Ñ → N), sólo letras."""
+    t = texto.upper().translate(str.maketrans('ÁÉÍÓÚÜÑ', 'AEIOUUN'))
+    return re.findall(r'[A-Z]{2,}', t)
+
+
+def _parecida(a, b):
+    """Iguales o con una letra de diferencia (tipeo): una de más o de menos
+    en palabras de 5+ letras ("VOTTI" / "VIOTTI"), una cambiada en las de 6+."""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1 or min(len(a), len(b)) < (6 if len(a) == len(b) else 5):
+        return False
+    if len(a) > len(b):
+        a, b = b, a
+    i = 0
+    while i < len(a) and a[i] == b[i]:
+        i += 1
+    return a[i + (len(a) == len(b)):] == b[i + 1:]
+
+
+def _esta(apellido, palabras, truncadas):
+    # El texto del banco corta el nombre ("carina del valle algar" por
+    # ALGARVE): vale una palabra de 5+ letras con la que empiece el apellido.
+    # Y el mayor abrevia o también corta ("ASOC." por ASOCIACION, "Y/O BON"
+    # por BONETTO): vale un apellido de 3+ letras con el que empiece la palabra.
+    return any(_parecida(apellido, w)
+               or (truncadas and len(w) >= 5 and apellido.startswith(w))
+               or (len(apellido) >= 3 and w.startswith(apellido))
+               for w in palabras)
+
+
+def apellidos(m):
+    """Primera palabra del concepto del mayor ("ABRIL-BERTOLDI": las dos) y la
+    que sigue a "Y/O" (el cotitular: "TUR ABEL Y/O PEREZ M")."""
+    texto = FECHA_EN_CONCEPTO.sub('', m['concepto'].upper()).strip()   # "23/09 MAZZARELLO ..."
+    primera = _palabras(texto.split()[0]) if texto.split() else []
+    if not primera or primera[0] in NO_APELLIDOS:
+        return []
+    otro = re.search(r'Y\s*/\s*O\s+(\S+)', texto)
+    return primera + (_palabras(otro.group(1))[:1] if otro else [])
+
+
+def interno(m):
+    return bool(INTERNO.search(m['concepto']))
+
+
+def titular(b, nombres):
+    """Nombres conocidos del CUIT del movimiento del banco (socios / BCRA)."""
+    texto = b['concepto'] + ' ' + b.get('detalle', '')
+    c = CUIT.search(texto)
+    if not c or c.group() == CUIT_PROPIO or PROPIAS.search(texto):
+        return None, []
+    return c.group(), (nombres or {}).get(c.group(), [])
+
+
+def coincide_nombre(m, b, nombres):
+    """True: el apellido del asiento está en el nombre del banco (o los dos son
+    transferencias entre cuentas propias). False: no coincide. None: no hay con
+    qué comparar."""
+    texto = b['concepto'] + ' ' + b.get('detalle', '')
+    propio = bool(PROPIAS.search(texto))
+    _, conocidos = titular(b, nombres)
+    if interno(m):
+        return True if propio else (False if conocidos else None)
+    aps = apellidos(m)
+    if not aps:
+        return None
+    if propio:
+        return False
+    palabras = [w for w in _palabras(texto) if w not in NO_APELLIDOS]
+    if any(_esta(ap, palabras, True) or any(_esta(ap, _palabras(n), False) for n in conocidos) for ap in aps):
+        return True
+    return False if conocidos else None
+
+
 def subconjunto(objetivo, candidatos, tol=0):
     """Busca entre candidatos [(centavos, item)] un grupo que sume objetivo (± tol)."""
     cands = sorted(candidatos, key=lambda c: -abs(c[0]))[:24]
@@ -101,8 +204,11 @@ def subconjunto(objetivo, candidatos, tol=0):
     return mejor[1] if mejor else None
 
 
-def conciliar(mayor, banco, banco_ant, banco_cod=None):
-    """Cruza los movimientos. Devuelve la lista de grupos conciliados."""
+def conciliar(mayor, banco, banco_ant, banco_cod=None, nombres=None):
+    """Cruza los movimientos. Devuelve la lista de grupos conciliados.
+
+    nombres: {cuit: [nombre, ...]} del padrón de socios y del BCRA, para
+    comparar el apellido del asiento con el titular de la transferencia."""
     for lista in (mayor, banco, banco_ant):
         for x in lista:
             x['ok'] = False
@@ -113,17 +219,22 @@ def conciliar(mayor, banco, banco_ant, banco_cod=None):
             x['ok'] = True
         grupos.append({'tipo': tipo, 'mayor': ms, 'banco': bs, 'nota': nota})
 
-    # 1) Uno a uno: mismo importe, fecha cercana (primero los más cercanos y parecidos)
+    # 1) Uno a uno: mismo importe, fecha cercana. Con varios del mismo importe
+    #    manda el nombre: primero los que coincide el apellido, después los que
+    #    no hay con qué comparar y al final los de otro titular (un tercero que
+    #    paga por el socio); dentro de cada grupo, los más cercanos y parecidos.
     pares = []
     for i, m in enumerate(mayor):
         for j, b in enumerate(banco):
             if b['importe'] == m['importe'] and b['importe'] != 0 and not rubro_gasto(b['concepto'], banco_cod):
                 d = abs((b['fecha'] - m['fecha']).days)
                 if d <= DIAS_1A1:
-                    pares.append((d, -parecido(m, b), i, j, m, b))
-    for *_, m, b in sorted(pares, key=lambda p: p[:4]):
+                    nombre = coincide_nombre(m, b, nombres)
+                    nivel = {True: 0, None: 1, False: 2}[nombre]
+                    pares.append((nivel, d, -parecido(m, b), i, j, m, b, nombre))
+    for *_, m, b, nombre in sorted(pares, key=lambda p: p[:5]):
         if not m['ok'] and not b['ok']:
-            cerrar('Uno a uno', [m], [b])
+            cerrar('Uno a uno', [m], [b], NOTA_NOMBRE if nombre is False else '')
 
     # 2) Un asiento de valores contra varias acreditaciones del banco
     for tol in (0, TOL_CENTAVOS):
