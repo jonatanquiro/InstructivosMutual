@@ -455,7 +455,8 @@
       const detalle = m.detalle ? `<small>${esc(m.detalle)}</small>` : "";
       // Mayor y banco ya se distinguen por la columna: la etiqueta es sólo para
       // lo que viene del mes anterior.
-      const lado = m.lado === "M" || m.lado === "B" ? "" : `<span class="cb-lado">${NOMBRE_LADO[m.lado]}</span>`;
+      const lado = m.lado === "M" || m.lado === "B" ? ""
+        : `<span class="cb-lado">${m.manual ? `Carga manual (${m.lado === "Q" ? "banco" : "mayor"})` : NOMBRE_LADO[m.lado]}</span>`;
       const notas = (m.obs ? ` <span class="conc-ind">💬${m.obs}</span>` : "");
       return `<div class="cb-mov ${elegidos.has(m.id) ? "cb-elegido" : ""}" data-mov="${m.id}">
         ${elegible ? `<input type="checkbox" class="cb-check" data-elegir="${m.id}" ${elegidos.has(m.id) ? "checked" : ""} title="Elegir para conciliar a mano" />` : ""}
@@ -543,6 +544,7 @@
       const acciones = (m) => abierto() ? `<span class="cb-acciones">
           <button type="button" class="conc-boton secundario" data-detalle="${m.id}">Buscar par</button>
           ${m.lado === "M" || m.lado === "B" ? `<button type="button" class="conc-boton secundario" data-messig="${m.id}" title="Ej.: del banco del 30, que se asienta el 1 del mes siguiente">Mes siguiente</button>` : ""}
+          ${m.manual ? `<button type="button" class="conc-boton secundario" data-borrar-manual="${m.id}">Borrar</button>` : ""}
         </span>` : `<span class="cb-acciones"><button type="button" class="conc-boton secundario" data-detalle="${m.id}">Ver</button></span>`;
       const mayor = lista.filter(esMayor);
       const banco = lista.filter((m) => !esMayor(m));
@@ -552,6 +554,22 @@
           coincidencias, o tildá varios (por ejemplo 1 del mayor y 3 del banco) y conciliá juntos.
           <strong>Mes siguiente</strong>: para lo de los últimos días que se registra el mes que viene.
         </div>
+        ${abierto() ? `<details class="cb-anteriores cb-manual" ${cargaManualAbierta ? "open" : ""}>
+            <summary>＋ Carga manual: una partida de antes que no está en ningún PDF (ej. un movimiento de agosto)</summary>
+            <p class="cb-gris">Queda como pendiente de este mes, del lado que elijas, y la conciliás como cualquier otra
+              (tildándola junto con su par). Ej.: el mayor arregla en octubre algo del banco de agosto → cargá acá el
+              movimiento de agosto del lado del banco.</p>
+            <form id="formManual" class="cb-form-manual">
+              <label>Lado <select name="lado" required>
+                <option value="banco">Banco (estaba en el banco y no en el mayor)</option>
+                <option value="mayor">Mayor (estaba en el mayor y no en el banco)</option></select></label>
+              <label>Fecha <input type="date" name="fecha" required /></label>
+              <label>Importe <input type="text" name="importe" inputmode="decimal" placeholder="-30.000,00" required /></label>
+              <label class="cb-ancho">Concepto <input type="text" name="concepto" maxlength="300" required /></label>
+              <label class="cb-ancho">Motivo (queda como observación) <input type="text" name="motivo" maxlength="900" required /></label>
+              <button type="submit" class="conc-boton">Agregar</button>
+            </form>
+          </details>` : ""}
         <div class="cb-columnas">
           <div><h3>En el mayor y no en el banco <span class="cb-gris">(${mayor.length})</span></h3>
             ${mayor.map((m) => renglon(m, { elegible: true, acciones: acciones(m) })).join("") || '<p class="cb-vacio">Nada.</p>'}</div>
@@ -642,6 +660,11 @@
         return ok && accionCruce(Number(t.dataset.deshacer), "deshacer");
       }
       if (t.dataset.messig) return mesSiguiente(Number(t.dataset.messig));
+      if (t.dataset.borrarManual) {
+        const ok = await preguntar("¿Borrar esta partida cargada a mano?", [
+          { valor: true, texto: "Borrar" }, { valor: false, texto: "Cancelar", secundario: true }]);
+        return ok && ejecutar(`/api/conciliacion/movimientos/${t.dataset.borrarManual}/borrar-manual`, { method: "POST" });
+      }
       if (t.dataset.detalle) return abrirPanel(Number(t.dataset.detalle));
       if (t.dataset.elegirGrupo !== undefined) {
         e.preventDefault();
@@ -658,6 +681,38 @@
         actualizarBarra();
       }
     });
+    // Carga manual. El importe se escribe como en pantalla: "-30.000,50"
+    // (también acepta "-30000.50").
+    let cargaManualAbierta = false;
+    function leerImporte(texto) {
+      const t = String(texto).trim().replace(/\s|\$/g, "");
+      if (t.includes(",")) return Number(t.replace(/\./g, "").replace(",", "."));
+      if (/^-?\d{1,3}(\.\d{3})+$/.test(t)) return Number(t.replace(/\./g, ""));
+      return Number(t);
+    }
+    document.getElementById("contenidoSeccion").addEventListener("toggle", (e) => {
+      if (e.target.classList?.contains("cb-manual")) cargaManualAbierta = e.target.open;
+    }, true);
+    document.getElementById("contenidoSeccion").addEventListener("submit", async (e) => {
+      if (e.target.id !== "formManual") return;
+      e.preventDefault();
+      const f = new FormData(e.target);
+      const importeManual = leerImporte(f.get("importe"));
+      if (!Number.isFinite(importeManual) || importeManual === 0) {
+        return preguntar("El importe no es válido. Escribilo como en pantalla, por ejemplo -30.000,00.",
+          [{ valor: true, texto: "Entendido" }]);
+      }
+      const ok = await preguntar(`Se agrega del lado del ${f.get("lado")}: ${fechaCorta(f.get("fecha"))} · ` +
+        `${f.get("concepto")} · ${importe(importeManual)}. ¿Confirmás?`, [
+        { valor: true, texto: "Agregar" }, { valor: false, texto: "Cancelar", secundario: true }]);
+      if (!ok) return;
+      await ejecutar(`/api/conciliacion/periodos/${datos.periodo.id}/manual`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lado: f.get("lado"), fecha: f.get("fecha"), importe: importeManual,
+          concepto: f.get("concepto"), motivo: f.get("motivo") }),
+      }, () => { cargaManualAbierta = false; setTimeout(() => aviso("ok", "Partida agregada: tildala junto con su par y conciliá."), 0); });
+    });
+
     document.getElementById("contenidoSeccion").addEventListener("change", (e) => {
       if (e.target.name === "filtroProp") { filtroPropuestas = e.target.value; mostrar = POR_PAGINA; pintarConciliar(); }
     });

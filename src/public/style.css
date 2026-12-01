@@ -2834,6 +2834,12 @@ main.cb-main { max-width: 1200px; padding-bottom: 10rem; }
 .cb-columnas h3, .cb-paso h3 { font-size: 1rem; margin: 0.8rem 0 0.4rem; }
 .cb-anteriores, .cb-dia { background: var(--superficie); border: 1px solid var(--borde); border-radius: 8px; padding: 0.4rem 0.8rem; margin-top: 0.6rem; }
 .cb-anteriores summary, .cb-dia summary { cursor: pointer; padding: 0.2rem 0; }
+.cb-manual { margin: 0 0 0.8rem; }
+.cb-form-manual { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.5rem 0.8rem; align-items: end; padding: 0.3rem 0 0.5rem; }
+.cb-form-manual label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; color: var(--texto-secundario); }
+.cb-form-manual .cb-ancho { grid-column: span 2; }
+.cb-form-manual input, .cb-form-manual select { padding: 0.35rem 0.5rem; border: 1px solid var(--borde); border-radius: 6px; background: var(--superficie); color: var(--texto); font: inherit; }
+@media (max-width: 480px) { .cb-form-manual .cb-ancho { grid-column: auto; } }
 .cb-dia summary .conc-boton { padding: 0.1rem 0.5rem; font-size: 0.75rem; margin-left: 0.5rem; }
 .cb-tabla { border-collapse: collapse; width: 100%; max-width: 640px; margin-bottom: 0.8rem; }
 .cb-tabla th, .cb-tabla td { text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid var(--borde); }

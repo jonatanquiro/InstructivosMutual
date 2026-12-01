@@ -528,7 +528,8 @@ async function prepararArrastre(periodoId, usuarioId) {
     const req = () => new sql.Request(transaccion).input("p", sql.Int, periodoId);
 
     // 1) Copiar los pendientes del mes anterior (una sola vez).
-    const rHay = await req().query("SELECT COUNT(*) AS n FROM conc_movimientos WHERE periodo_id = @p AND lado IN ('Q', 'R')");
+    const rHay = await req().query(
+      `SELECT COUNT(*) AS n FROM conc_movimientos WHERE periodo_id = @p AND lado IN ('Q', 'R') AND NOT ${ES_MANUAL}`);
     if (rHay.recordset[0].n === 0) {
       const rPend = await req().input("ant", sql.Int, anterior.id).query(`
         SELECT m.* FROM conc_movimientos m
@@ -691,7 +692,7 @@ async function quitarArrastre(req, periodoId, usuarioId) {
     SELECT DISTINCT c.id, CASE WHEN c.origen = 'manual' OR c.resuelto_por IS NOT NULL THEN 1 ELSE 0 END AS tocado
     FROM conc_cruces c JOIN conc_cruce_items ci ON ci.cruce_id = c.id
     JOIN conc_movimientos m ON m.id = ci.movimiento_id
-    WHERE c.periodo_id = @p AND c.deshecho = 0 AND m.lado IN ('Q', 'R')
+    WHERE c.periodo_id = @p AND c.deshecho = 0 AND m.lado IN ('Q', 'R') AND NOT m.${ES_MANUAL}
   `);
   const borrar = rCruces.recordset.filter((c) => !c.tocado).map((c) => c.id);
   const deshacer = rCruces.recordset.filter((c) => c.tocado).map((c) => c.id);
@@ -719,13 +720,14 @@ async function quitarArrastre(req, periodoId, usuarioId) {
       .query("UPDATE conc_cruces SET nota = @nota WHERE id = @id");
   }
   // Los arrastrados que nadie usó se borran; los que tienen historia quedan como 'X'.
+  // Las partidas cargadas a mano (carga manual) no son arrastre: se quedan.
   await req().input("p", sql.Int, periodoId).query(`
     DELETE m FROM conc_movimientos m
-    WHERE m.periodo_id = @p AND m.lado IN ('Q', 'R')
+    WHERE m.periodo_id = @p AND m.lado IN ('Q', 'R') AND NOT m.${ES_MANUAL}
       AND NOT EXISTS (SELECT 1 FROM conc_cruce_items ci WHERE ci.movimiento_id = m.id)
       AND NOT EXISTS (SELECT 1 FROM conc_observaciones o WHERE o.movimiento_id = m.id)
       AND NOT EXISTS (SELECT 1 FROM conc_revisados v WHERE v.movimiento_id = m.id);
-    UPDATE conc_movimientos SET lado = 'X' WHERE periodo_id = @p AND lado IN ('Q', 'R');
+    UPDATE conc_movimientos SET lado = 'X' WHERE periodo_id = @p AND lado IN ('Q', 'R') AND NOT ${ES_MANUAL};
   `);
 }
 
@@ -898,6 +900,11 @@ function calcularCuadre(periodo, movimientos, cruces, conArrastre) {
   }
   if (conArrastre) {
     totMesAnt = suma(movimientos.filter((m) => m.lado === "Q")) - suma(movimientos.filter((m) => m.lado === "R"));
+  } else {
+    // Sin arrastre, las partidas cargadas a mano (de antes del punto de
+    // partida) también explican la diferencia de saldos al inicio.
+    totMesAnt += suma(movimientos.filter((m) => m.lado === "Q" && m.manual))
+      - suma(movimientos.filter((m) => m.lado === "R" && m.manual));
   }
 
   const iniMayor = centavos(periodo.saldo_ini_mayor);
@@ -1396,6 +1403,69 @@ async function marcarMesSiguiente(movimientoId, usuarioId) {
   });
 }
 
+// ------------------------------------------------- Carga manual
+//
+// Partidas pendientes de antes del punto de partida que no vienen en ningún
+// PDF cargado (ej. un movimiento del banco de agosto que el mayor arregla en
+// octubre con "06/08- VIOTTI CARLOS -30.000"). Se cargan a mano como si fueran
+// pendientes arrastrados: del banco ('Q') o del mayor ('R'), con clave
+// "Q|MANUAL|..." para distinguirlas (las relecturas y el arrastre no las tocan).
+// El motivo queda como observación, con quién la cargó y cuándo.
+const ES_MANUAL = "clave LIKE '_|MANUAL|%'";
+
+async function agregarPartidaManual(periodoId, datos, usuarioId) {
+  const lado = datos.lado === "banco" ? "Q" : datos.lado === "mayor" ? "R" : null;
+  const fecha = /^\d{4}-\d{2}-\d{2}$/.test(datos.fecha || "") ? new Date(`${datos.fecha}T00:00:00Z`) : null;
+  const concepto = String(datos.concepto || "").trim().slice(0, 300);
+  const motivo = String(datos.motivo || "").trim().slice(0, 900);
+  const importe = Math.round(Number(datos.importe) * 100) / 100;
+  if (!lado) throw new ErrorConciliacion("Elegí si es del banco o del mayor.");
+  if (!fecha || Number.isNaN(fecha.getTime())) throw new ErrorConciliacion("La fecha no es válida.");
+  if (!concepto) throw new ErrorConciliacion("Falta el concepto.");
+  if (!Number.isFinite(importe) || importe === 0) throw new ErrorConciliacion("El importe tiene que ser distinto de cero.");
+  if (!motivo) throw new ErrorConciliacion("Contá por qué se carga a mano (queda como observación).");
+
+  return enTransaccion(periodoId, async (req) => {
+    const p = (await req().query("SELECT anio, mes FROM conc_periodos WHERE id = @periodoId")).recordset[0];
+    if (fecha >= new Date(Date.UTC(p.anio, p.mes, 1))) {
+      throw new ErrorConciliacion("La fecha tiene que ser de este mes o anterior.");
+    }
+    const r = await req()
+      .input("lado", sql.Char(1), lado)
+      .input("clave", sql.NVarChar, `${lado}|MANUAL|${Date.now()}`)
+      .input("fecha", sql.Date, fecha)
+      .input("concepto", sql.NVarChar, concepto)
+      .input("importe", sql.Decimal(18, 2), importe)
+      .query(`INSERT INTO conc_movimientos (periodo_id, lado, clave, orden, fecha, concepto, detalle, importe, por_acreditar)
+              OUTPUT inserted.id VALUES (@periodoId, @lado, @clave, 0, @fecha, @concepto, 'Carga manual', @importe, 0)`);
+    const id = r.recordset[0].id;
+    await req().input("id", sql.Int, id).input("texto", sql.NVarChar, `Carga manual: ${motivo}`)
+      .input("usuarioId", sql.Int, usuarioId)
+      .query("INSERT INTO conc_observaciones (movimiento_id, texto, usuario_id) VALUES (@id, @texto, @usuarioId)");
+    return id;
+  });
+}
+
+// Se saca de la pantalla (queda como 'X' con su observación, para auditoría).
+async function borrarPartidaManual(movimientoId, usuarioId) {
+  const pool = await getPool();
+  const r = await pool.request().input("id", sql.Int, movimientoId)
+    .query(`SELECT periodo_id, CASE WHEN ${ES_MANUAL} AND lado IN ('Q', 'R') THEN 1 ELSE 0 END AS manual
+            FROM conc_movimientos WHERE id = @id`);
+  const mov = r.recordset[0];
+  if (!mov) throw new ErrorConciliacion("Ese movimiento no existe.");
+  if (!mov.manual) throw new ErrorConciliacion("Sólo se pueden borrar las partidas cargadas a mano.");
+  return enTransaccion(mov.periodo_id, async (req) => {
+    const rUso = await req().input("id", sql.Int, movimientoId).query(`
+      SELECT COUNT(*) AS n FROM conc_cruce_items ci JOIN conc_cruces c ON c.id = ci.cruce_id
+      WHERE ci.movimiento_id = @id AND c.deshecho = 0 AND c.estado = 'conciliado'
+    `);
+    if (rUso.recordset[0].n) throw new ErrorConciliacion("Está conciliada: primero deshacé esa conciliación.");
+    await descartarPropuestasDe(req, [movimientoId], usuarioId);
+    await req().input("id", sql.Int, movimientoId).query("UPDATE conc_movimientos SET lado = 'X' WHERE id = @id");
+  });
+}
+
 // aceptar / rechazar una propuesta, o deshacer algo conciliado o marcado.
 // Nada se borra: queda registrado quién lo hizo y cuándo.
 async function resolverCruce(cruceId, accion, usuarioId) {
@@ -1521,6 +1591,7 @@ async function cargarPeriodo(periodoId) {
     pool.request().input("id", sql.Int, periodoId).query(`
       SELECT m.id, m.lado, m.orden, m.fecha, m.concepto, m.detalle, m.comprob, m.nro, m.suc, m.importe, m.saldo,
              m.por_acreditar, m.cuit, m.rubro_gasto,
+             CASE WHEN m.lado IN ('Q', 'R') AND m.${ES_MANUAL} THEN 1 ELSE 0 END AS manual,
              (SELECT COUNT(*) FROM conc_observaciones o WHERE o.movimiento_id = m.id) AS obs,
              CASE WHEN EXISTS (SELECT 1 FROM conc_revisados v WHERE v.movimiento_id = m.id) THEN 1 ELSE 0 END AS revisado
       FROM conc_movimientos m WHERE m.periodo_id = @id AND m.lado <> 'X' ORDER BY m.lado, m.orden
@@ -1641,6 +1712,8 @@ module.exports = {
   resolverCruce,
   marcarMesSiguiente,
   aceptarExactas,
+  agregarPartidaManual,
+  borrarPartidaManual,
   detalleMovimiento,
   agregarObservacion,
   marcarRevisado,

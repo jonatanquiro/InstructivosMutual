@@ -510,6 +510,33 @@ router.post("/movimientos/:id/mes-siguiente", async (req, res) => {
   }
 });
 
+// Carga manual de una partida de antes del punto de partida (ej. de agosto).
+router.post("/periodos/:id/manual", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: "Pedido inválido" });
+  try {
+    const movimientoId = await datos.agregarPartidaManual(id, req.body || {}, req.session.usuarioId);
+    res.json({ ok: true, movimientoId });
+  } catch (error) {
+    if (error instanceof datos.ErrorConciliacion) return res.status(409).json({ error: error.message });
+    console.error("Error en la carga manual:", error);
+    res.status(500).json({ error: "Error de servidor" });
+  }
+});
+
+router.post("/movimientos/:id/borrar-manual", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: "Pedido inválido" });
+  try {
+    await datos.borrarPartidaManual(id, req.session.usuarioId);
+    res.json({ ok: true });
+  } catch (error) {
+    if (error instanceof datos.ErrorConciliacion) return res.status(409).json({ error: error.message });
+    console.error("Error borrando la carga manual:", error);
+    res.status(500).json({ error: "Error de servidor" });
+  }
+});
+
 // Conciliar de una vez las propuestas exactas que se ven en pantalla (lo
 // aprieta la contadora; el servidor vuelve a controlar que sean exactas).
 router.post("/periodos/:id/aceptar-exactas", async (req, res) => {
