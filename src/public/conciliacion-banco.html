@@ -543,7 +543,7 @@
     function htmlSinPar(lista, anteriores) {
       const acciones = (m) => abierto() ? `<span class="cb-acciones">
           <button type="button" class="conc-boton secundario" data-detalle="${m.id}">Buscar par</button>
-          ${m.lado === "M" || m.lado === "B" ? `<button type="button" class="conc-boton secundario" data-messig="${m.id}" title="Ej.: del banco del 30, que se asienta el 1 del mes siguiente">Mes siguiente</button>` : ""}
+          ${m.lado === "M" || m.lado === "B" || m.manual ? `<button type="button" class="conc-boton secundario" data-messig="${m.id}" title="Ej.: del banco del 30, que se asienta el 1 del mes siguiente">Mes siguiente</button>` : ""}
           ${m.manual ? `<button type="button" class="conc-boton secundario" data-borrar-manual="${m.id}">Borrar</button>` : ""}
         </span>` : `<span class="cb-acciones"><button type="button" class="conc-boton secundario" data-detalle="${m.id}">Ver</button></span>`;
       const mayor = lista.filter(esMayor);
@@ -852,7 +852,7 @@
         <p class="cb-estado">${textoEstado}</p>
         ${d.abierto && (d.estado === "conciliado" || d.estado === "mes_siguiente") && d.cruceId
           ? `<button type="button" data-p-deshacer="${d.cruceId}">Deshacer</button>` : ""}
-        ${d.abierto && d.pendiente && (m.lado === "M" || m.lado === "B")
+        ${d.abierto && d.pendiente && (m.lado === "M" || m.lado === "B" || local.manual)
           ? `<button type="button" class="secundario" data-p-messig="${m.id}">Se registra el mes siguiente</button>` : ""}
 
         ${d.pendiente ? `<h4>Posibles pares</h4>

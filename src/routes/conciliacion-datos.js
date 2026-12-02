@@ -1398,11 +1398,13 @@ async function crearCruceManual(periodoId, idsPedidos, usuarioId, nota, destinoD
 async function marcarMesSiguiente(movimientoId, usuarioId) {
   const pool = await getPool();
   const r = await pool.request().input("id", sql.Int, movimientoId)
-    .query("SELECT periodo_id, lado FROM conc_movimientos WHERE id = @id");
+    .query(`SELECT periodo_id, lado, CASE WHEN ${ES_MANUAL} THEN 1 ELSE 0 END AS manual FROM conc_movimientos WHERE id = @id`);
   const mov = r.recordset[0];
   if (!mov) throw new ErrorConciliacion("Ese movimiento no existe.");
-  if (mov.lado !== "M" && mov.lado !== "B") {
-    throw new ErrorConciliacion("Sólo se puede marcar un asiento o un movimiento del banco de este mes.");
+  // También una carga manual: queda como partida conciliatoria del mes siguiente.
+  const manual = mov.manual && (mov.lado === "Q" || mov.lado === "R");
+  if (mov.lado !== "M" && mov.lado !== "B" && !manual) {
+    throw new ErrorConciliacion("Sólo se puede marcar un asiento, un movimiento del banco de este mes o una carga manual.");
   }
   return enTransaccion(mov.periodo_id, async (req) => {
     await movimientosParaCruzar(req, [movimientoId]);
