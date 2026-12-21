@@ -1420,6 +1420,37 @@ async function marcarMesSiguiente(movimientoId, usuarioId) {
   });
 }
 
+// "Pasar a gastos": un renglón pendiente (del mes o arrastrado, del mayor o
+// del banco) que se regulariza con el asiento de gastos. Es lo mismo que pasar
+// a gastos la diferencia de un cruce: el renglón se concilia contra un ajuste
+// del lado del banco y el opuesto queda pendiente como «Diferencias a imputar
+// en gastos», que se concilia con el asiento de gastos o pasa al mes
+// siguiente al cerrar. Deshacer el cruce borra los dos ajustes.
+async function pasarAGastos(movimientoId, usuarioId) {
+  const pool = await getPool();
+  const r = await pool.request().input("id", sql.Int, movimientoId)
+    .query("SELECT periodo_id, lado, rubro_gasto FROM conc_movimientos WHERE id = @id");
+  const mov = r.recordset[0];
+  if (!mov) throw new ErrorConciliacion("Ese movimiento no existe.");
+  if (!["M", "B", "R", "Q"].includes(mov.lado)) {
+    throw new ErrorConciliacion("Sólo se puede pasar a gastos un asiento o un movimiento del banco pendiente.");
+  }
+  if (mov.rubro_gasto) throw new ErrorConciliacion("Ese renglón ya es un gasto: se concilia con el asiento de gastos.");
+  return enTransaccion(mov.periodo_id, async (req) => {
+    const movs = await movimientosParaCruzar(req, [movimientoId]);
+    const importe = centavos(movs[0].importe);
+    if (importe === 0) throw new ErrorConciliacion("Ese renglón no tiene importe.");
+    // Igual que en un cruce a mano: diferencia = mayor - banco.
+    const diferencia = pesos(ES_MAYOR(movs[0]) ? importe : -importe);
+    await descartarPropuestasDe(req, [movimientoId], usuarioId);
+    const ajuste = await agregarAjuste(req, mov.periodo_id, movs, diferencia, "gastos");
+    return insertarCruce(req, mov.periodo_id, {
+      ids: [movimientoId, ajuste.entra], regla: "Pasado a gastos (manual)", estado: "conciliado", usuarioId,
+      nota: "Se regulariza con el asiento de gastos.",
+    });
+  });
+}
+
 // ------------------------------------------------- Carga manual
 //
 // Partidas pendientes de antes del punto de partida que no vienen en ningún
@@ -1729,6 +1760,7 @@ module.exports = {
   crearCruceManual,
   resolverCruce,
   marcarMesSiguiente,
+  pasarAGastos,
   aceptarExactas,
   agregarPartidaManual,
   borrarPartidaManual,

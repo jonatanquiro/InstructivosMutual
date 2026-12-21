@@ -537,6 +537,20 @@ router.post("/movimientos/:id/borrar-manual", async (req, res) => {
   }
 });
 
+// "Pasar a gastos": un renglón pendiente que se regulariza con el asiento de gastos.
+router.post("/movimientos/:id/a-gastos", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: "Pedido inválido" });
+  try {
+    await datos.pasarAGastos(id, req.session.usuarioId);
+    res.json({ ok: true });
+  } catch (error) {
+    if (error instanceof datos.ErrorConciliacion) return res.status(409).json({ error: error.message });
+    console.error("Error pasando a gastos:", error);
+    res.status(500).json({ error: "Error de servidor" });
+  }
+});
+
 // Conciliar de una vez las propuestas exactas que se ven en pantalla (lo
 // aprieta la contadora; el servidor vuelve a controlar que sean exactas).
 router.post("/periodos/:id/aceptar-exactas", async (req, res) => {

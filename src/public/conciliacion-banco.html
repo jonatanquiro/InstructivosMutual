@@ -544,6 +544,7 @@
       const acciones = (m) => abierto() ? `<span class="cb-acciones">
           <button type="button" class="conc-boton secundario" data-detalle="${m.id}">Buscar par</button>
           ${["M", "B", "R", "Q"].includes(m.lado) ? `<button type="button" class="conc-boton secundario" data-messig="${m.id}" title="Ej.: del banco del 30, que se asienta el 1 del mes siguiente">Mes siguiente</button>` : ""}
+          ${["M", "B", "R", "Q"].includes(m.lado) && !m.rubro_gasto ? `<button type="button" class="conc-boton secundario" data-agastos="${m.id}" title="Se regulariza con el asiento de gastos">A gastos</button>` : ""}
           ${m.manual ? `<button type="button" class="conc-boton secundario" data-borrar-manual="${m.id}">Borrar</button>` : ""}
         </span>` : `<span class="cb-acciones"><button type="button" class="conc-boton secundario" data-detalle="${m.id}">Ver</button></span>`;
       const mayor = lista.filter(esMayor);
@@ -660,6 +661,7 @@
         return ok && accionCruce(Number(t.dataset.deshacer), "deshacer");
       }
       if (t.dataset.messig) return mesSiguiente(Number(t.dataset.messig));
+      if (t.dataset.agastos) return aGastos(Number(t.dataset.agastos));
       if (t.dataset.borrarManual) {
         const ok = await preguntar("¿Borrar esta partida cargada a mano?", [
           { valor: true, texto: "Borrar" }, { valor: false, texto: "Cancelar", secundario: true }]);
@@ -751,6 +753,15 @@
         "Queda pendiente (no se concilia), pasa al mes que viene al cerrar y ahí se cruza.", [
         { valor: true, texto: "Sí, mes siguiente" }, { valor: false, texto: "Cancelar", secundario: true }]);
       if (ok) await ejecutar(`/api/conciliacion/movimientos/${id}/mes-siguiente`, { method: "POST" });
+    }
+
+    async function aGastos(id) {
+      const m = porId.get(id);
+      const ok = await preguntar(`«${m.concepto}» del ${fechaCorta(m.fecha)} por ${pesos(m.importe)}: ¿pasa a gastos? ` +
+        "Queda conciliado y el importe pendiente como «Diferencias a imputar en gastos» hasta conciliarlo con el " +
+        "asiento de gastos (si no, pasa al mes siguiente al cerrar).", [
+        { valor: true, texto: "Sí, a gastos" }, { valor: false, texto: "Cancelar", secundario: true }]);
+      if (ok) await ejecutar(`/api/conciliacion/movimientos/${id}/a-gastos`, { method: "POST" });
     }
 
     // --- Elegir varios y conciliar a mano
@@ -854,6 +865,8 @@
           ? `<button type="button" data-p-deshacer="${d.cruceId}">Deshacer</button>` : ""}
         ${d.abierto && d.pendiente && ["M", "B", "R", "Q"].includes(m.lado)
           ? `<button type="button" class="secundario" data-p-messig="${m.id}">Se registra el mes siguiente</button>` : ""}
+        ${d.abierto && d.pendiente && ["M", "B", "R", "Q"].includes(m.lado) && !local.rubro_gasto
+          ? `<button type="button" class="secundario" data-p-agastos="${m.id}">Pasar a gastos</button>` : ""}
 
         ${d.pendiente ? `<h4>Posibles pares</h4>
           ${pares.length ? pares.map((s, i) => `<div class="conc-sugerencia">
@@ -882,6 +895,7 @@
       }));
       cont.querySelector("[data-p-deshacer]")?.addEventListener("click", (e) => accionCruce(Number(e.target.dataset.pDeshacer), "deshacer").then(() => abrirPanel(id)));
       cont.querySelector("[data-p-messig]")?.addEventListener("click", () => mesSiguiente(m.id).then(() => abrirPanel(id)));
+      cont.querySelector("[data-p-agastos]")?.addEventListener("click", () => aGastos(m.id).then(() => abrirPanel(id)));
       document.getElementById("btnObs")?.addEventListener("click", async () => {
         const texto = document.getElementById("txtObs").value.trim();
         if (!texto) return;
